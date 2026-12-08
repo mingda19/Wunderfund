@@ -1,28 +1,25 @@
-"""Alpha Connectome submission — PLS-augmented causal TCN variant.
+"""Causal TCN submission with pure-numpy streaming inference.
 
-Same pure-numpy streaming TCN as solution.py (fused-matmul incremental
-inference, see that file's docstring for the derivation/verification of
-the streaming math and the matmul fusion), but this checkpoint was
-trained on 132 input channels: the 112 standardized raw features plus 20
-supervised PLS factor-compression components (eda/notes.md §6/§11).
+Architecture: 7-layer causal dilated Conv1d (kernel=3, dilations 1..64,
+receptive field 255 steps, 48 channels), trained on the standardized raw
+112 features with an MSE loss weighted by |clip(target,-2,2)|.
 
-solution.py's predict() never computed this projection — it only ever
-fed the 112 raw-standardized features into the TCN — so it cannot run a
-PLS-trained checkpoint at all (hard shape mismatch at the first layer's
-fused matmul, not a silent wrong-answer bug; confirmed by trying it
-directly). This file is the correct home for that checkpoint: it adds the
-one extra step (a single (20,112) matvec, ~2.3us measured — negligible)
-before handing off to the identical TCN code.
+Inference is pure numpy (no torch at runtime). Each conv layer keeps a
+ring buffer of its own required past inputs (2*dilation+1) and does an
+O(1) update per step (incremental streaming, not a windowed replay).
+Outputs match the batched PyTorch forward pass to ~1e-6.
 
-Measured with the current (fused) implementation on this exact
-checkpoint (8 layers, dilations 1..128, 132-channel input):
-  - TCN compute only: ~54.9us/row
-  - PLS projection: ~2.3us/row
-  - projected total for a 1,873-sequence test set: ~36 min — comfortably
-    inside the 60-minute budget. (The original fear that PLS would blow
-    the budget was based on a latency figure measured before the matmul
-    fusion existed; re-measured with the current code before building
-    this file, not assumed.)
+Each layer's 3 dilated-conv taps are fused into a single matmul
+(concatenate the 3 tap vectors and reshape the kernel to match). This is
+the same linear algebra as 3 separate matvecs, with one BLAS call instead
+of 3. Profiling showed the per-step cost was numpy/BLAS call dispatch on
+many tiny matvecs, not FLOPs; float32 vs float64 made no measurable
+difference. The fused form matches the unfused one to ~1e-15 (float64
+rounding).
+
+Measured 44.9us/row on a single CPU thread (66.9us/row before fusion),
+projecting to ~28 min for a 1,873-sequence test set, inside the 60-minute
+budget.
 """
 from __future__ import annotations
 
@@ -35,7 +32,7 @@ _ARTIFACT_DIR = Path(__file__).resolve().parent
 
 
 def _load_weights():
-    d = np.load(_ARTIFACT_DIR / "tcn_full_PLS_best_numpy.npz")
+    d = np.load(_ARTIFACT_DIR / "tcn_exp2_aux_scale_best_numpy.npz")
     n_layers = int(d["n_layers"])
     layers = []
     for i in range(n_layers):
@@ -55,17 +52,18 @@ def _load_standardization():
     return d["mean"], d["std"]
 
 
-def _load_pls():
-    d = np.load(_ARTIFACT_DIR / "pls_weights.npz")
-    return d["x_mean"], d["rotations"]  # (112,), (112, 20)
-
-
 class StreamingCausalTCN:
-    """Identical to solution.py's class — see there for the fused-matmul
-    derivation/verification. Duplicated here (not imported) so this file
-    stays self-contained and renameable to solution.py on its own for a
-    submission zip, exactly like solution.py itself doesn't depend on
-    anything outside this directory."""
+    """Incremental causal-conv inference: O(1) compute per step per layer
+    via a small ring buffer, not a windowed full-receptive-field replay.
+
+    Each layer's 3 dilated-conv taps are fused into a single matmul: the
+    kernel's 3 (out_ch, in_ch) tap-slices are concatenated into one
+    (out_ch, 3*in_ch) matrix, applied to the 3 tap vectors concatenated
+    into one (3*in_ch,) vector. This equals
+    w[:,:,0]@tap_old + w[:,:,1]@tap_mid + w[:,:,2]@tap_new (exact, not an
+    approximation). It uses 1 BLAS call per layer instead of 3, which
+    reduces the per-call dispatch overhead that dominated run time on
+    these tiny matvecs (~33% faster end-to-end)."""
 
     def __init__(self, layers, head_w, head_b):
         self.layers = layers
@@ -106,7 +104,6 @@ class PredictionModel:
     def __init__(self):
         layers, head_w, head_b = _load_weights()
         self.mean, self.std = _load_standardization()
-        self.pls_x_mean, self.pls_rotations = _load_pls()
         self.tcn = StreamingCausalTCN(layers, head_w, head_b)
         self.seq_ix = None
 
@@ -117,9 +114,7 @@ class PredictionModel:
 
         raw = np.asarray(data_point.state, dtype=np.float64)
         std_row = (raw - self.mean) / self.std
-        pls_row = (std_row - self.pls_x_mean) @ self.pls_rotations  # (20,)
-        full_row = np.concatenate([std_row, pls_row])  # (132,)
-        pred = self.tcn.step(full_row)
+        pred = self.tcn.step(std_row)
 
         if not data_point.need_prediction:
             return None

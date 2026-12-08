@@ -1,7 +1,23 @@
+# Competition data, and anything derived from it
 datasets/
-
-*.zip
-.DS_Store
-*.pt
+eda/artifacts/
+eda/outputs/
+experiments/*/runs/
+submissions/
+*.parquet
 *.npz
-runs/
+*.pt
+*.zip
+*.log
+*.onnx
+
+# The organisers' starter pack
+baseline/
+docs/
+/METRIC.md
+/utils.py
+
+# Noise
+__pycache__/
+.DS_Store
+.env
